@@ -39,7 +39,7 @@ async function webhook(request,env){
  for(const entry of payload.entry||[])for(const change of entry.changes||[])for(const msg of change.value?.messages||[])if(msg.type==="text"&&msg.text?.body)incoming.push({from:msg.from,text:msg.text.body});
  for(const msg of incoming){
   try{
-   if(env.ROBIN_SETTINGS&&(await env.ROBIN_SETTINGS.get("enabled"))!=="true")continue;
+   if(!env.ROBIN_SETTINGS || (await env.ROBIN_SETTINGS.get("enabled"))!=="true")continue;
    if(!env.GEMINI_API_KEY||!env.WHATSAPP_ACCESS_TOKEN||!env.WHATSAPP_PHONE_NUMBER_ID)continue;
    await sendWhatsApp(env,msg.from,await askGemini(env,msg.text));
   }catch(e){console.error("Processing error",e.message)}
