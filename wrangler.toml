@@ -1,0 +1,8 @@
+name = "robin-ai"
+main = "src/index.js"
+compatibility_date = "2026-12-22"
+
+# Optional KV binding; create a namespace named ROBIN_SETTINGS before enabling it.
+# [[kv_namespaces]]
+# binding = "ROBIN_SETTINGS"
+# id = "YOUR_KV_NAMESPACE_ID"
