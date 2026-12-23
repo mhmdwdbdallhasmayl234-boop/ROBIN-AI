@@ -25,6 +25,52 @@ async function sendWhatsApp(env,to,message){
  if(!res.ok)throw new Error("WhatsApp send failed: "+res.status);
  return res.json();
 }
+async function askGeminiMessages(env,messages){
+ const clean=(Array.isArray(messages)?messages:[]).slice(-12).filter(m=>m&&typeof m.content==="string"&&["system","user","assistant"].includes(m.role));
+ const prompt=clean.map(m=>(m.role==="assistant"?"ROBIN AI":m.role==="system"?"تعليمات":"العميل")+": "+m.content.slice(0,4000)).join("\n\n");
+ return askGemini(env,prompt||"مرحباً");
+}
+function safeEqual(a,b){
+ if(typeof a!=="string"||typeof b!=="string"||a.length!==b.length)return false;
+ let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;
+}
+async function openAICompat(request,env){
+ if(!env.ROBIN_API_KEY)return json({error:{message:"ROBIN_API_KEY is not configured",type:"server_error"}},503);
+ const auth=request.headers.get("authorization")||"";
+ if(!safeEqual(auth,"Bearer "+env.ROBIN_API_KEY))return json({error:{message:"Unauthorized",type:"authentication_error"}},401);
+ let data;try{data=await request.json()}catch{return json({error:{message:"Invalid JSON"}},400)}
+ const messages=Array.isArray(data.messages)?data.messages:[];
+ if(!messages.length)return json({error:{message:"messages is required"}},400);
+ try{
+  const reply=await askGeminiMessages(env,messages);
+  return json({id:"chatcmpl-robin",object:"chat.completion",created:Math.floor(Date.now()/1000),model:data.model||"robin-ai",choices:[{index:0,message:{role:"assistant",content:reply},finish_reason:"stop"}]});
+ }catch(e){console.error("OpenAI-compatible API error",e.message);return json({error:{message:"تعذر الاتصال بخدمة الذكاء الاصطناعي حالياً."}},502)}
+}
+async function sendMessenger(env,psid,message){
+ const endpoint="https://graph.facebook.com/"+(env.META_GRAPH_VERSION||"v22.0")+"/me/messages";
+ const res=await fetch(endpoint,{method:"POST",headers:{"authorization":"Bearer "+env.MESSENGER_PAGE_ACCESS_TOKEN,"content-type":"application/json"},body:JSON.stringify({recipient:{id:psid},messaging_type:"RESPONSE",message:{text:message}})});
+ if(!res.ok)throw new Error("Messenger send failed: "+res.status);
+ return res.json();
+}
+async function messengerWebhook(request,env){
+ const u=new URL(request.url);
+ if(request.method==="GET"){
+  if(u.searchParams.get("hub.mode")==="subscribe"&&env.MESSENGER_VERIFY_TOKEN&&safeEqual(u.searchParams.get("hub.verify_token")||"",env.MESSENGER_VERIFY_TOKEN))return new Response(u.searchParams.get("hub.challenge")||"",{status:200});
+  return new Response("Messenger webhook verification failed",{status:403});
+ }
+ if(request.method!=="POST")return new Response("Method not allowed",{status:405});
+ const body=await request.text();
+ if(!await verifySignature(request,body,env.META_APP_SECRET))return new Response("Invalid signature",{status:401});
+ let payload;try{payload=JSON.parse(body)}catch{return new Response("Invalid JSON",{status:400})}
+ if(payload.object!=="page")return new Response("EVENT_RECEIVED",{status:200});
+ if(!env.MESSENGER_PAGE_ACCESS_TOKEN||!env.ROBIN_SETTINGS||(await env.ROBIN_SETTINGS.get("enabled"))!=="true")return new Response("EVENT_RECEIVED",{status:200});
+ for(const entry of payload.entry||[])for(const event of entry.messaging||[]){
+  const psid=event.sender?.id;const textBody=event.message?.text;
+  if(!psid||!textBody||event.message?.is_echo)continue;
+  try{const reply=await askGemini(env,textBody);await sendMessenger(env,psid,reply)}catch(e){console.error("Messenger processing error",e.message)}
+ }
+ return new Response("EVENT_RECEIVED",{status:200});
+}
 async function webhook(request,env){
  const u=new URL(request.url);
  if(request.method==="GET"){
@@ -50,7 +96,7 @@ export default {async fetch(request,env){
  const u=new URL(request.url);
  if(u.pathname==="/"&&request.method==="GET")return new Response(page,{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store"}});
  if(u.pathname==="/health")return json({ok:true,service:"ROBIN AI"});
- if(u.pathname==="/api/status"&&request.method==="GET")return json({whatsapp:!!(env.WHATSAPP_ACCESS_TOKEN&&env.WHATSAPP_PHONE_NUMBER_ID&&env.META_VERIFY_TOKEN&&env.META_APP_SECRET),ai:!!env.GEMINI_API_KEY,enabled:env.ROBIN_SETTINGS?(await env.ROBIN_SETTINGS.get("enabled"))==="true":false});
+ if(u.pathname==="/api/status"&&request.method==="GET")return json({whatsapp:!!(env.WHATSAPP_ACCESS_TOKEN&&env.WHATSAPP_PHONE_NUMBER_ID&&env.META_VERIFY_TOKEN&&env.META_APP_SECRET),messenger:!!(env.MESSENGER_PAGE_ACCESS_TOKEN&&env.MESSENGER_VERIFY_TOKEN&&env.META_APP_SECRET),api:!!env.ROBIN_API_KEY,ai:!!env.GEMINI_API_KEY,enabled:env.ROBIN_SETTINGS?(await env.ROBIN_SETTINGS.get("enabled"))==="true":false});
  if(u.pathname==="/api/reply"&&request.method==="POST"){
   if(!env.GEMINI_API_KEY)return json({error:"مفتاح الذكاء الاصطناعي غير مضبوط."},503);
   let data;try{data=await request.json()}catch{return json({error:"صيغة الطلب غير صحيحة."},400)}
@@ -59,6 +105,8 @@ export default {async fetch(request,env){
   try{return json({reply:await askGemini(env,"اكتب رداً مناسباً على الرسالة التالية نيابة عن مساعد محمد عوض. لا تدّع أنك محمد، ولا تخترع معلومات أو مواعيد أو وعوداً. إذا احتاج الأمر قرار محمد فاذكر أنك سترفع له الطلب. الرسالة: "+message)})}
   catch(e){console.error("Manual reply error",e.message);return json({error:"تعذر الاتصال بخدمة الذكاء الاصطناعي حالياً."},502)}
  }
+ if(u.pathname==="/v1/chat/completions"&&request.method==="POST")return openAICompat(request,env);
+ if(u.pathname==="/messenger/webhook")return messengerWebhook(request,env);
  if(u.pathname==="/webhook")return webhook(request,env);
  return json({error:"not_found"},404);
 }};
